@@ -44,6 +44,14 @@ $ curl -s https://boring-registry.example.com:5601/.well-known/terraform.json | 
 }
 ```
 
+## Availability
+
+Issuers are discovered in the background and retried until they succeed, so the server starts even if an issuer is unreachable.
+Tokens from an issuer that has not been discovered are rejected with `401`, and the `login.v1` block is omitted from the discovery document until the first issuer is available.
+
+`/readyz` returns `503` until every configured issuer has completed its first discovery attempt, then `200`.
+A failed attempt still counts, so an unreachable issuer never keeps the server unready.
+
 Once a login was performed with `terraform login boring-registry.example.com:5601` or `tofu login boring-registry.example.com:5601`, the OIDC token is stored locally.
 With a command similar to `jq -r '.credentials."boring-registry.example.com:5601".token' ~/.terraform.d/credentials.tfrc.json`, the token can be inspected.
 

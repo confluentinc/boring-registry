@@ -20,6 +20,7 @@ type OidcProvider struct {
 	clientIdentifier   string
 	acceptNonJWTTokens bool
 	provider           atomic.Pointer[oidc.Provider]
+	attempted          atomic.Bool
 }
 
 var (
@@ -138,6 +139,11 @@ func (o *OidcProvider) Endpoints() (authURL, tokenURL string, ok bool) {
 	return endpoint.AuthURL, endpoint.TokenURL, true
 }
 
+// DiscoveryAttempted reports whether the first discovery attempt has finished, successfully or not.
+func (o *OidcProvider) DiscoveryAttempted() bool {
+	return o.attempted.Load()
+}
+
 // NewOidcProvider never blocks or fails; discovery retries in the background until ctx ends.
 func NewOidcProvider(ctx context.Context, issuer, clientIdentifier string, acceptNonJWTTokens bool) *OidcProvider {
 	o := &OidcProvider{
@@ -159,6 +165,7 @@ func (o *OidcProvider) discoverUntilReady(ctx context.Context) {
 		discoveryCtx, cancel := context.WithTimeout(httpCtx, oidcDiscoveryTimeout)
 		provider, err := oidc.NewProvider(discoveryCtx, o.issuer)
 		cancel()
+		o.attempted.Store(true)
 		if err == nil {
 			o.provider.Store(provider)
 			o.logger.Info("finished initializing OIDC provider",

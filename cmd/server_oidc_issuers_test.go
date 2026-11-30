@@ -75,7 +75,7 @@ func TestAuthMiddlewareStartsWithAllIssuersDown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	start := time.Now()
-	mw, login, err := authMiddleware(ctx)
+	mw, login, _, err := authMiddleware(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, mw)
 	assert.Less(t, time.Since(start), time.Second)
@@ -99,7 +99,7 @@ func TestAuthMiddlewareIssuersRecoverWhileRunning(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, login, err := authMiddleware(ctx)
+	_, login, _, err := authMiddleware(ctx)
 	require.NoError(t, err)
 	fetch := discoveryFetcher(t, login)
 	assert.Nil(t, fetch().LoginV1)
@@ -117,7 +117,7 @@ func TestAuthMiddlewareInvalidLoginConfigDoesNotFailStartup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mw, login, err := authMiddleware(ctx)
+	mw, login, _, err := authMiddleware(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, mw)
 
@@ -125,4 +125,49 @@ func TestAuthMiddlewareInvalidLoginConfigDoesNotFailStartup(t *testing.T) {
 	d := discoveryFetcher(t, login)()
 	assert.Nil(t, d.LoginV1)
 	assert.NotEmpty(t, d.ModulesV1)
+}
+
+func readyzStatus(mux *http.ServeMux) int {
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	return rec.Code
+}
+
+func TestReadinessWaitsForFirstDiscoveryAttemptOnly(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(slow.Close)
+	down := newFlappingIssuer(t, false)
+	setOidcFlags(t,
+		fmt.Sprintf("client_id=first;issuer=%s", down.URL),
+		fmt.Sprintf("client_id=second;issuer=%s", slow.URL),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _, ready, err := authMiddleware(ctx)
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	registerReadiness(mux, ready)
+
+	assert.Equal(t, http.StatusServiceUnavailable, readyzStatus(mux), "an issuer is still being attempted")
+
+	close(release)
+	require.Eventually(t, func() bool { return readyzStatus(mux) == http.StatusOK }, 5*time.Second, 10*time.Millisecond,
+		"failed attempts must still make the server ready")
+}
+
+func TestReadinessWithoutOidcIsImmediate(t *testing.T) {
+	setOidcFlags(t)
+	flagAuthStaticTokens = []string{"token"}
+	t.Cleanup(func() { flagAuthStaticTokens = nil })
+
+	_, _, ready, err := authMiddleware(context.Background())
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	registerReadiness(mux, ready)
+	assert.Equal(t, http.StatusOK, readyzStatus(mux))
 }

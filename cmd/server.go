@@ -228,7 +228,7 @@ func init() {
 func serveMux(ctx context.Context) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 
-	authMiddleware, login, err := authMiddleware(ctx)
+	authMiddleware, login, ready, err := authMiddleware(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +244,7 @@ func serveMux(ctx context.Context) (*http.ServeMux, error) {
 
 	registerMetrics(mux)
 	registerDiscovery(mux, login)
+	registerReadiness(mux, ready)
 
 	s, err := setupStorage(ctx)
 	if err != nil {
@@ -503,6 +504,32 @@ func setupOkta() ([]auth.Provider, loginSource) {
 	return p, login
 }
 
+// readiness reports whether the server should receive traffic.
+type readiness func() bool
+
+// providersReady is true once every provider that performs discovery has finished its first attempt.
+// An unreachable issuer counts as attempted, so readiness never depends on issuer health.
+func providersReady(providers []auth.Provider) readiness {
+	return func() bool {
+		for _, p := range providers {
+			if d, ok := p.(interface{ DiscoveryAttempted() bool }); ok && !d.DiscoveryAttempted() {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func registerReadiness(mux *http.ServeMux, ready readiness) {
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready() {
+			http.Error(w, "oidc discovery in progress", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ok"))
+	})
+}
+
 // loginSource returns the login configuration to advertise, or nil if it is not available (yet).
 type loginSource func() *discovery.LoginV1
 
@@ -510,7 +537,7 @@ func staticLogin(login *discovery.LoginV1) loginSource {
 	return func() *discovery.LoginV1 { return login }
 }
 
-func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, error) {
+func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, readiness, error) {
 	providers := []auth.Provider{}
 
 	if flagAuthStaticTokens != nil {
@@ -520,7 +547,7 @@ func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, erro
 	// Check if OIDC or Okta are configured, we only want to allow one at a time.
 	// OIDC is recommended, we want to deprecate our Okta-specific implementation and use our OIDC implementation instead, which Okta also supports.
 	if (flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0) && flagAuthOktaIssuer != "" {
-		return nil, nil, errors.New("both OIDC and Okta are configured, only one is allowed at a time")
+		return nil, nil, nil, errors.New("both OIDC and Okta are configured, only one is allowed at a time")
 	}
 
 	// The login configuration is resolved per request, as the OIDC providers look up the
@@ -532,7 +559,7 @@ func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, erro
 			var err error
 			ps, login, err = setupOidc(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		} else if flagAuthOktaIssuer != "" {
 			ps, login = setupOkta()
@@ -540,7 +567,7 @@ func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, erro
 		providers = append(providers, ps...)
 	}
 
-	return auth.Middleware(providers...), login, nil
+	return auth.Middleware(providers...), login, providersReady(providers), nil
 }
 
 func registerMetrics(mux *http.ServeMux) {

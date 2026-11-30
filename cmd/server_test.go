@@ -92,7 +92,7 @@ func TestAuthMiddleware(t *testing.T) {
 		flagAuthOidc = test.authOidc
 
 		ctx, cancel := context.WithCancel(context.Background())
-		mw, login, err := authMiddleware(ctx)
+		mw, login, _, err := authMiddleware(ctx)
 		if test.wantErr {
 			assert.Error(t, err)
 			assert.ErrorContains(t, err, test.errMessage)
