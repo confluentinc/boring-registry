@@ -165,14 +165,15 @@ func (o *OidcProvider) discoverUntilReady(ctx context.Context) {
 		discoveryCtx, cancel := context.WithTimeout(httpCtx, oidcDiscoveryTimeout)
 		provider, err := oidc.NewProvider(discoveryCtx, o.issuer)
 		cancel()
-		o.attempted.Store(true)
 		if err == nil {
 			o.provider.Store(provider)
+			o.attempted.Store(true)
 			o.logger.Info("finished initializing OIDC provider",
 				slog.String("issuer", o.issuer), slog.String("took", time.Since(start).String()))
 			return
 		}
 
+		o.attempted.Store(true)
 		o.logger.Warn("OIDC discovery failed, retrying",
 			slog.String("issuer", o.issuer), slog.String("err", err.Error()), slog.String("retry_in", backoff.String()))
 		select {

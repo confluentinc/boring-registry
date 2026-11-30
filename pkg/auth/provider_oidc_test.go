@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -507,4 +508,28 @@ func TestOidcProviderKeyFetchOutageAfterDiscovery(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return provider.Verify(t.Context(), rotatedToken) == nil
 	}, 5*time.Second, 50*time.Millisecond, "key refresh recovers after the outage")
+}
+
+func TestOidcProviderPublishedBeforeAttemptedIsReported(t *testing.T) {
+	var issuer string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                issuer,
+			"authorization_endpoint":                issuer + "/auth",
+			"token_endpoint":                        issuer + "/token",
+			"jwks_uri":                              issuer + "/keys",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	}))
+	defer s.Close()
+	issuer = s.URL
+
+	for range 200 {
+		provider := NewOidcProvider(t.Context(), issuer, "registry", false)
+		for !provider.DiscoveryAttempted() {
+			runtime.Gosched()
+		}
+		_, _, ok := provider.Endpoints()
+		require.True(t, ok, "a completed successful attempt must already have a usable provider")
+	}
 }
