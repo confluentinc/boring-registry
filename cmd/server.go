@@ -8,10 +8,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -434,7 +436,28 @@ func parseOidc(ctx context.Context) ([]auth.OidcConfig, error) {
 		parsedList = append(parsedList, *parsed)
 	}
 
+	for _, config := range parsedList {
+		if err := validateOidcConfig(config); err != nil {
+			return nil, err
+		}
+	}
+
 	return parsedList, nil
+}
+
+func validateOidcConfig(config auth.OidcConfig) error {
+	var err error
+
+	issuer, parseErr := url.Parse(config.Issuer)
+	if config.Issuer == "" || parseErr != nil || !issuer.IsAbs() || issuer.Host == "" {
+		err = errors.Join(err, fmt.Errorf("issuer %q: must be an absolute URL", config.Issuer))
+	}
+
+	if config.ClientID == "" {
+		err = errors.Join(err, fmt.Errorf("issuer %q: client_id is required", config.Issuer))
+	}
+
+	return err
 }
 
 func setupOidc(ctx context.Context) ([]auth.Provider, loginSource, error) {
@@ -456,29 +479,29 @@ func setupOidc(ctx context.Context) ([]auth.Provider, loginSource, error) {
 		// The discovery document only advertises login for the first provider
 		if i == 0 {
 			if hasGlobalLoginFlags {
-				login = staticLogin(&discovery.LoginV1{
+				static := &discovery.LoginV1{
 					Client:     flagAuthOktaClientId,
 					GrantTypes: flagLoginGrantTypes,
 					Authz:      flagAuthOktaAuthz,
 					Token:      flagAuthOktaToken,
 					Ports:      flagLoginPorts,
 					Scopes:     flagLoginScopes,
-				})
-			} else {
-				login = func() *discovery.LoginV1 {
-					authURL, tokenURL, ok := provider.Endpoints()
-					if !ok {
-						return nil
-					}
-					return &discovery.LoginV1{
-						Client:     config.ClientID,
-						GrantTypes: config.LoginGrants,
-						Authz:      authURL,
-						Token:      tokenURL,
-						Ports:      config.LoginPorts,
-						Scopes:     config.Scopes,
-					}
 				}
+				if err := static.Validate(); err != nil {
+					return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
+				}
+				login = staticLogin(static)
+			} else {
+				fromConfig := &discovery.LoginV1{
+					Client:     config.ClientID,
+					GrantTypes: config.LoginGrants,
+					Ports:      config.LoginPorts,
+					Scopes:     config.Scopes,
+				}
+				if err := fromConfig.ValidateConfig(); err != nil {
+					return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
+				}
+				login = discoveredLogin(provider, config)
 			}
 		}
 
@@ -488,20 +511,53 @@ func setupOidc(ctx context.Context) ([]auth.Provider, loginSource, error) {
 	return providers, login, nil
 }
 
-func setupOkta() ([]auth.Provider, loginSource) {
+func setupOkta() ([]auth.Provider, loginSource, error) {
 	slog.Debug("setting up okta auth", slog.String("issuer", flagAuthOktaIssuer), slog.String("client-id", flagAuthOktaClientId))
 	slog.Warn("Okta auth is deprecated, please migrate to OIDC auth")
 	p := []auth.Provider{auth.NewOktaProvider(flagAuthOktaIssuer, flagAuthOktaClaims...)}
-	login := staticLogin(&discovery.LoginV1{
+	login := &discovery.LoginV1{
 		Client:     flagAuthOktaClientId,
 		GrantTypes: flagLoginGrantTypes,
 		Authz:      flagAuthOktaAuthz,
 		Token:      flagAuthOktaToken,
 		Ports:      flagLoginPorts,
 		Scopes:     flagLoginScopes,
-	})
+	}
+	if err := login.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
+	}
 
-	return p, login
+	return p, staticLogin(login), nil
+}
+
+// discoveredLogin advertises login once the provider is discovered, checking the endpoints a single time.
+func discoveredLogin(provider *auth.OidcProvider, config auth.OidcConfig) loginSource {
+	var once sync.Once
+	var resolved *discovery.LoginV1
+
+	return func() *discovery.LoginV1 {
+		authURL, tokenURL, ok := provider.Endpoints()
+		if !ok {
+			return nil
+		}
+
+		once.Do(func() {
+			login := &discovery.LoginV1{
+				Client:     config.ClientID,
+				GrantTypes: config.LoginGrants,
+				Authz:      authURL,
+				Token:      tokenURL,
+				Ports:      config.LoginPorts,
+				Scopes:     config.Scopes,
+			}
+			if err := login.ValidateEndpoints(); err != nil {
+				slog.Warn("omitting login from service discovery", slog.String("issuer", config.Issuer), slog.String("err", err.Error()))
+				return
+			}
+			resolved = login
+		})
+		return resolved
+	}
 }
 
 // readiness reports whether the server should receive traffic.
@@ -555,14 +611,17 @@ func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, read
 	var login loginSource
 	if flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0 || flagAuthOktaIssuer != "" {
 		var ps []auth.Provider
+		var err error
 		if flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0 {
-			var err error
 			ps, login, err = setupOidc(ctx)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 		} else if flagAuthOktaIssuer != "" {
-			ps, login = setupOkta()
+			ps, login, err = setupOkta()
+			if err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		providers = append(providers, ps...)
 	}
@@ -592,13 +651,7 @@ func registerDiscovery(mux *http.ServeMux, login loginSource) {
 		}
 
 		if login != nil {
-			if l := login(); l != nil {
-				if err := l.Validate(); err != nil {
-					slog.Warn("omitting invalid login configuration from service discovery", slog.String("err", err.Error()))
-				} else {
-					options = append(options, discovery.WithLoginV1(l))
-				}
-			}
+			options = append(options, discovery.WithLoginV1(login()))
 		}
 
 		terraformJSON, err := json.Marshal(discovery.NewDiscovery(options...))
