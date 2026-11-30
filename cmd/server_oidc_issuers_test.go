@@ -50,16 +50,18 @@ func setOidcFlags(t *testing.T, configs ...string) {
 	t.Cleanup(func() { flagAuthOidc = nil })
 }
 
-func fetchDiscovery(t *testing.T, login loginSource) discovery.Discovery {
+func discoveryFetcher(t *testing.T, login loginSource) func() discovery.Discovery {
 	t.Helper()
 	mux := http.NewServeMux()
 	registerDiscovery(mux, login)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/terraform.json", nil))
-	require.Equal(t, http.StatusOK, rec.Code)
-	var d discovery.Discovery
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
-	return d
+	return func() discovery.Discovery {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/terraform.json", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var d discovery.Discovery
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &d))
+		return d
+	}
 }
 
 func TestAuthMiddlewareStartsWithAllIssuersDown(t *testing.T) {
@@ -78,7 +80,7 @@ func TestAuthMiddlewareStartsWithAllIssuersDown(t *testing.T) {
 	require.NotNil(t, mw)
 	assert.Less(t, time.Since(start), time.Second)
 
-	d := fetchDiscovery(t, login)
+	d := discoveryFetcher(t, login)()
 	assert.Nil(t, d.LoginV1)
 	assert.NotEmpty(t, d.ModulesV1)
 
@@ -99,11 +101,28 @@ func TestAuthMiddlewareIssuersRecoverWhileRunning(t *testing.T) {
 	defer cancel()
 	_, login, err := authMiddleware(ctx)
 	require.NoError(t, err)
-	assert.Nil(t, fetchDiscovery(t, login).LoginV1)
+	fetch := discoveryFetcher(t, login)
+	assert.Nil(t, fetch().LoginV1)
 
 	first.up.Store(true)
 	require.Eventually(t, func() bool {
-		d := fetchDiscovery(t, login)
+		d := fetch()
 		return d.LoginV1 != nil && d.LoginV1.Client == "first" && d.LoginV1.Authz == first.URL+"/auth"
 	}, 10*time.Second, 50*time.Millisecond)
+}
+
+func TestAuthMiddlewareInvalidLoginConfigDoesNotFailStartup(t *testing.T) {
+	issuer := newFlappingIssuer(t, true)
+	setOidcFlags(t, fmt.Sprintf("client_id=first;issuer=%s;login_ports=123", issuer.URL))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mw, login, err := authMiddleware(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, mw)
+
+	require.Eventually(t, func() bool { return login() != nil }, 5*time.Second, 10*time.Millisecond)
+	d := discoveryFetcher(t, login)()
+	assert.Nil(t, d.LoginV1)
+	assert.NotEmpty(t, d.ModulesV1)
 }

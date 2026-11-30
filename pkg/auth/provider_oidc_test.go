@@ -464,7 +464,7 @@ func TestOidcProviderKeyFetchOutageAfterDiscovery(t *testing.T) {
 		if keysHang.Load() {
 			select {
 			case <-r.Context().Done():
-			case <-time.After(2 * time.Second):
+			case <-time.After(30 * time.Second):
 			}
 			return
 		}
