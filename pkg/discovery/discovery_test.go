@@ -122,3 +122,17 @@ func TestLoginV1Validate(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginV1ValidateSplit(t *testing.T) {
+	t.Parallel()
+
+	noEndpoints := LoginV1{Client: "client", Ports: []int{10000, 10010}}
+	assert.NoError(t, noEndpoints.ValidateConfig())
+	assert.Error(t, noEndpoints.ValidateEndpoints())
+	assert.Error(t, noEndpoints.Validate())
+
+	noClient := LoginV1{Authz: "https://idp/auth", Token: "https://idp/token"}
+	assert.Error(t, noClient.ValidateConfig())
+	assert.NoError(t, noClient.ValidateEndpoints())
+	assert.Error(t, noClient.Validate())
+}
