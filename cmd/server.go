@@ -8,10 +8,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -228,7 +230,7 @@ func init() {
 func serveMux(ctx context.Context) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 
-	authMiddleware, logins, err := authMiddleware(ctx)
+	authMiddleware, login, ready, err := authMiddleware(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +245,8 @@ func serveMux(ctx context.Context) (*http.ServeMux, error) {
 	instrumentation := o11y.NewMiddleware(metrics.Http)
 
 	registerMetrics(mux)
-	registerDiscovery(mux, logins)
+	registerDiscovery(mux, login)
+	registerReadiness(mux, ready)
 
 	s, err := setupStorage(ctx)
 	if err != nil {
@@ -433,38 +436,50 @@ func parseOidc(ctx context.Context) ([]auth.OidcConfig, error) {
 		parsedList = append(parsedList, *parsed)
 	}
 
+	for _, config := range parsedList {
+		if err := validateOidcConfig(config); err != nil {
+			return nil, err
+		}
+	}
+
 	return parsedList, nil
 }
 
-func setupOidc(ctx context.Context) ([]auth.Provider, []*discovery.LoginV1, error) {
-	authCtx, cancelAuthCtx := context.WithTimeout(ctx, 15*time.Second)
-	defer cancelAuthCtx()
+func validateOidcConfig(config auth.OidcConfig) error {
+	var err error
 
-	oidcConfigs, error := parseOidc(ctx)
-	if error != nil {
-		return nil, nil, fmt.Errorf("failed to parse OIDC configuration: %w", error)
+	issuer, parseErr := url.Parse(config.Issuer)
+	if config.Issuer == "" || parseErr != nil || !issuer.IsAbs() || issuer.Host == "" {
+		err = errors.Join(err, fmt.Errorf("issuer %q: must be an absolute URL", config.Issuer))
+	}
+
+	if config.ClientID == "" {
+		err = errors.Join(err, fmt.Errorf("issuer %q: client_id is required", config.Issuer))
+	}
+
+	return err
+}
+
+func setupOidc(ctx context.Context) ([]auth.Provider, loginSource, error) {
+	oidcConfigs, err := parseOidc(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse OIDC configuration: %w", err)
 	}
 
 	providers := []auth.Provider{}
-	logins := []*discovery.LoginV1{}
+	var login loginSource
 
 	// Check if global login flags are provided
 	hasGlobalLoginFlags := flagAuthOktaAuthz != "" && flagAuthOktaToken != "" && flagAuthOktaClientId != ""
 
 	for i, config := range oidcConfigs {
 		slog.Debug("setting up oidc auth", slog.Any("config", config))
-		provider, err := auth.NewOidcProvider(authCtx, config.Issuer, config.ClientID, config.AcceptNonJWTTokens)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to set up oidc provider: %w", err)
-		}
+		provider := auth.NewOidcProvider(ctx, config.Issuer, config.ClientID, config.AcceptNonJWTTokens)
 
-		// Only create login configuration for the first provider if global login flags are provided
-		// or if this is the first provider and no global flags are provided
-		if (hasGlobalLoginFlags && i == 0) || (!hasGlobalLoginFlags && i == 0) {
-			var login *discovery.LoginV1
+		// The discovery document only advertises login for the first provider
+		if i == 0 {
 			if hasGlobalLoginFlags {
-				// Use global login flags
-				login = &discovery.LoginV1{
+				static := &discovery.LoginV1{
 					Client:     flagAuthOktaClientId,
 					GrantTypes: flagLoginGrantTypes,
 					Authz:      flagAuthOktaAuthz,
@@ -472,44 +487,113 @@ func setupOidc(ctx context.Context) ([]auth.Provider, []*discovery.LoginV1, erro
 					Ports:      flagLoginPorts,
 					Scopes:     flagLoginScopes,
 				}
+				if err := static.Validate(); err != nil {
+					return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
+				}
+				login = staticLogin(static)
 			} else {
-				// Use provider-specific login configuration
-				login = &discovery.LoginV1{
+				fromConfig := &discovery.LoginV1{
 					Client:     config.ClientID,
 					GrantTypes: config.LoginGrants,
-					Authz:      provider.AuthURL(),
-					Token:      provider.TokenURL(),
 					Ports:      config.LoginPorts,
 					Scopes:     config.Scopes,
 				}
+				if err := fromConfig.ValidateConfig(); err != nil {
+					return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
+				}
+				login = discoveredLogin(provider, config)
 			}
-			logins = append(logins, login)
 		}
 
 		providers = append(providers, provider)
 	}
 
-	return providers, logins, nil
+	return providers, login, nil
 }
 
-func setupOkta() ([]auth.Provider, []*discovery.LoginV1) {
+func setupOkta() ([]auth.Provider, loginSource, error) {
 	slog.Debug("setting up okta auth", slog.String("issuer", flagAuthOktaIssuer), slog.String("client-id", flagAuthOktaClientId))
 	slog.Warn("Okta auth is deprecated, please migrate to OIDC auth")
 	p := []auth.Provider{auth.NewOktaProvider(flagAuthOktaIssuer, flagAuthOktaClaims...)}
-	login := []*discovery.LoginV1{&discovery.LoginV1{
+	login := &discovery.LoginV1{
 		Client:     flagAuthOktaClientId,
 		GrantTypes: flagLoginGrantTypes,
 		Authz:      flagAuthOktaAuthz,
 		Token:      flagAuthOktaToken,
 		Ports:      flagLoginPorts,
 		Scopes:     flagLoginScopes,
-	},
+	}
+	if err := login.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid login configuration: %w", err)
 	}
 
-	return p, login
+	return p, staticLogin(login), nil
 }
 
-func authMiddleware(ctx context.Context) (endpoint.Middleware, []*discovery.LoginV1, error) {
+// discoveredLogin advertises login once the provider is discovered, checking the endpoints a single time.
+func discoveredLogin(provider *auth.OidcProvider, config auth.OidcConfig) loginSource {
+	var once sync.Once
+	var resolved *discovery.LoginV1
+
+	return func() *discovery.LoginV1 {
+		authURL, tokenURL, ok := provider.Endpoints()
+		if !ok {
+			return nil
+		}
+
+		once.Do(func() {
+			login := &discovery.LoginV1{
+				Client:     config.ClientID,
+				GrantTypes: config.LoginGrants,
+				Authz:      authURL,
+				Token:      tokenURL,
+				Ports:      config.LoginPorts,
+				Scopes:     config.Scopes,
+			}
+			if err := login.ValidateEndpoints(); err != nil {
+				slog.Warn("omitting login from service discovery", slog.String("issuer", config.Issuer), slog.String("err", err.Error()))
+				return
+			}
+			resolved = login
+		})
+		return resolved
+	}
+}
+
+// readiness reports whether the server should receive traffic.
+type readiness func() bool
+
+// providersReady is true once every provider that performs discovery has finished its first attempt.
+// An unreachable issuer counts as attempted, so readiness never depends on issuer health.
+func providersReady(providers []auth.Provider) readiness {
+	return func() bool {
+		for _, p := range providers {
+			if d, ok := p.(interface{ DiscoveryAttempted() bool }); ok && !d.DiscoveryAttempted() {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func registerReadiness(mux *http.ServeMux, ready readiness) {
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready() {
+			http.Error(w, "oidc discovery in progress", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ok"))
+	})
+}
+
+// loginSource returns the login configuration to advertise, or nil if it is not available (yet).
+type loginSource func() *discovery.LoginV1
+
+func staticLogin(login *discovery.LoginV1) loginSource {
+	return func() *discovery.LoginV1 { return login }
+}
+
+func authMiddleware(ctx context.Context) (endpoint.Middleware, loginSource, readiness, error) {
 	providers := []auth.Provider{}
 
 	if flagAuthStaticTokens != nil {
@@ -519,34 +603,30 @@ func authMiddleware(ctx context.Context) (endpoint.Middleware, []*discovery.Logi
 	// Check if OIDC or Okta are configured, we only want to allow one at a time.
 	// OIDC is recommended, we want to deprecate our Okta-specific implementation and use our OIDC implementation instead, which Okta also supports.
 	if (flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0) && flagAuthOktaIssuer != "" {
-		return nil, nil, errors.New("both OIDC and Okta are configured, only one is allowed at a time")
+		return nil, nil, nil, errors.New("both OIDC and Okta are configured, only one is allowed at a time")
 	}
 
-	// We construct the discovery.LoginV1 on this level, as we need the OIDC provider to look up the
-	// authorization and token endpoints dynamically to populate the LoginV1
-	var logins []*discovery.LoginV1
+	// The login configuration is resolved per request, as the OIDC providers look up the
+	// authorization and token endpoints in the background
+	var login loginSource
 	if flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0 || flagAuthOktaIssuer != "" {
 		var ps []auth.Provider
+		var err error
 		if flagAuthOidcIssuer != "" || len(flagAuthOidc) > 0 {
-			var err error
-			ps, logins, err = setupOidc(ctx)
+			ps, login, err = setupOidc(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		} else if flagAuthOktaIssuer != "" {
-			ps, logins = setupOkta()
+			ps, login, err = setupOkta()
+			if err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		providers = append(providers, ps...)
 	}
 
-	// Only validate the first login configuration, as the discovery mechanism only supports one
-	if len(logins) > 0 && logins[0] != nil {
-		if err := logins[0].Validate(); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	return auth.Middleware(providers...), logins, nil
+	return auth.Middleware(providers...), login, providersReady(providers), nil
 }
 
 func registerMetrics(mux *http.ServeMux) {
@@ -563,27 +643,26 @@ func registerMetrics(mux *http.ServeMux) {
 	mux.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
 }
 
-func registerDiscovery(mux *http.ServeMux, logins []*discovery.LoginV1) error {
-	options := []discovery.Option{
-		discovery.WithModulesV1(fmt.Sprintf("%s/", prefixModules)),
-		discovery.WithProvidersV1(fmt.Sprintf("%s/", prefixProviders)),
-	}
-
-	for _, login := range logins {
-		options = append(options, discovery.WithLoginV1(login))
-	}
-
-	terraformJSON, err := json.Marshal(discovery.NewDiscovery(options...))
-	if err != nil {
-		return err
-	}
-
+func registerDiscovery(mux *http.ServeMux, login loginSource) {
 	mux.HandleFunc("/.well-known/terraform.json", func(w http.ResponseWriter, r *http.Request) {
+		options := []discovery.Option{
+			discovery.WithModulesV1(fmt.Sprintf("%s/", prefixModules)),
+			discovery.WithProvidersV1(fmt.Sprintf("%s/", prefixProviders)),
+		}
+
+		if login != nil {
+			options = append(options, discovery.WithLoginV1(login()))
+		}
+
+		terraformJSON, err := json.Marshal(discovery.NewDiscovery(options...))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
 		w.Header().Add("Content-type", "application/json")
 		w.Write(terraformJSON)
 	})
-
-	return nil
 }
 
 func registerModule(mux *http.ServeMux, s storage.Storage, auth endpoint.Middleware, metrics *o11y.ModuleMetrics, instrumentation o11y.Middleware, proxyUrlService core.ProxyUrlService, auditLogger audit.Logger) error {

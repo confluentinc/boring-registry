@@ -25,11 +25,12 @@ type LoginV1 struct {
 }
 
 func (l *LoginV1) Validate() error {
-	var err error
+	return errors.Join(l.ValidateConfig(), l.ValidateEndpoints())
+}
 
-	if l.Client == "" {
-		err = errors.Join(err, fmt.Errorf("client: client identifier value is required but not configured"))
-	}
+// ValidateEndpoints checks the authorization and token endpoints, which OIDC discovery supplies.
+func (l *LoginV1) ValidateEndpoints() error {
+	var err error
 
 	if l.Authz == "" {
 		err = errors.Join(err, fmt.Errorf("authz: is required but not configured"))
@@ -37,6 +38,17 @@ func (l *LoginV1) Validate() error {
 
 	if l.Token == "" {
 		err = errors.Join(err, fmt.Errorf("token: is required but not configured"))
+	}
+
+	return err
+}
+
+// ValidateConfig checks the fields that come from configuration rather than from OIDC discovery.
+func (l *LoginV1) ValidateConfig() error {
+	var err error
+
+	if l.Client == "" {
+		err = errors.Join(err, fmt.Errorf("client: client identifier value is required but not configured"))
 	}
 
 	if len(l.Ports) != 0 && len(l.Ports) != 2 {
