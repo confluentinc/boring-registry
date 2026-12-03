@@ -68,6 +68,10 @@ server:
     maxReplicas: 100
     targetCPUUtilizationPercentage: 80
 
+  # Readiness waits for the first OIDC discovery attempt (/readyz) instead of /metrics.
+  readyzProbe:
+    enabled: false
+
   #
   # Server configuration.
   #

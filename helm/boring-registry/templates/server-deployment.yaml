@@ -166,7 +166,7 @@ spec:
               port: telemetry
           readinessProbe:
             httpGet:
-              path: /metrics
+              path: {{ if .Values.server.readyzProbe.enabled }}/readyz{{ else }}/metrics{{ end }}
               port: telemetry
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
